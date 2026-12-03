@@ -31,42 +31,46 @@
 
 CREATE SCHEMA IF NOT EXISTS systools;
  
--- DROP FUNCTION systools.pg_tcpcheck(TEXT, INTEGER, INTEGER, TEXT);
 CREATE OR REPLACE FUNCTION systools.pg_tcpcheck(
-    p_targets TEXT,
+    p_targets      TEXT,
     p_default_port INTEGER DEFAULT 5432,
-    p_timeout INTEGER DEFAULT 2,
-    p_log_level TEXT DEFAULT 'notice' -- Nuevo parámetro de control
+    p_timeout      INTEGER DEFAULT 2,
+    p_log_level    TEXT    DEFAULT 'notice'
 )
 RETURNS TABLE (
-    ip INET,
-    port INTEGER,
-    status_connect BOOLEAN
+    ip             INET,
+    port           INTEGER,
+    status_connect BOOLEAN,
+    latency_ms     NUMERIC(10,2)
 )
 LANGUAGE plpgsql
-SET search_path = systools, pg_temp
+SET search_path = pg_temp, fdw, pg_catalog
 SECURITY DEFINER
 AS $$
 DECLARE
     v_target_item TEXT;
-    v_raw_host TEXT;
-    v_raw_port TEXT;
-    v_shell_cmd TEXT;
-    v_success INTEGER;
-    v_old_log_level TEXT;
+    v_raw_host    TEXT;
+    v_raw_port    TEXT;
+    v_shell_cmd   TEXT;
+    v_success     INTEGER;
+    v_t0          TIMESTAMPTZ;
 BEGIN
-    -- 1. Validar nivel de log permitido para evitar errores de configuración
+    -- 1. Validar nivel de log permitido y timeout seguro
     IF LOWER(p_log_level) NOT IN ('debug5', 'debug4', 'debug3', 'debug2', 'debug1', 'log', 'notice', 'warning', 'error') THEN
         RAISE EXCEPTION 'Nivel de log "%" no válido. Use: debug5..1, log, notice, warning o error.', p_log_level;
     END IF;
 
+    IF p_timeout IS NULL OR p_timeout < 1 OR p_timeout > 30 THEN
+        RAISE EXCEPTION 'Timeout TCP inválido (%). Debe estar entre 1 y 30 segundos.', p_timeout;
+    END IF;
+
     -- 2. Aplicar configuración de log localmente para esta función
-    -- El tercer parámetro 'true' hace que el cambio sea local a la transacción
     PERFORM pg_catalog.set_config('client_min_messages', LOWER(p_log_level), true);
 
-    -- 3. Crear tabla temporal (Silenciamos cualquier aviso de creación con 'error')
+    -- 3. Crear tabla temporal en pg_temp (Silenciamos cualquier aviso de creación con 'error')
     PERFORM pg_catalog.set_config('client_min_messages', 'error', true);
-    CREATE TEMP TABLE IF NOT EXISTS tmp_tcp_check_result (res INTEGER);
+    DROP TABLE IF EXISTS pg_temp.tmp_tcp_check_result;
+    CREATE TEMP TABLE pg_temp.tmp_tcp_check_result (res INTEGER);
     PERFORM pg_catalog.set_config('client_min_messages', LOWER(p_log_level), true);
 
     -- 4. Procesar targets
@@ -84,40 +88,47 @@ BEGIN
             v_raw_port := p_default_port::TEXT;
         END IF;
 
-        -- Validación de IP/Puerto
+        -- Validación estricta de IP/Puerto (previene inyección en bash)
         BEGIN
-            ip := v_raw_host::INET;
+            ip   := v_raw_host::INET;
             port := v_raw_port::INTEGER;
+            IF port < 1 OR port > 65535 THEN
+                RAISE EXCEPTION 'Puerto fuera de rango';
+            END IF;
         EXCEPTION WHEN OTHERS THEN
-            -- Esta noticia se ocultará si p_log_level es 'warning' o 'error'
             RAISE NOTICE 'Formato inválido omitido: %', v_target_item;
             CONTINUE;
         END;
 
-        -- Ejecución de comando
         v_shell_cmd := FORMAT(
-            'timeout %s bash -c "echo > /dev/tcp/%s/%s" 2>/dev/null && echo 1 || echo 0',
+            'if timeout %s bash -c "echo > /dev/tcp/%s/%s" 2>/dev/null; then echo 1; else echo 0; fi',
             p_timeout,
-            ip,
+            host(ip),
             port
         );
 
-        TRUNCATE tmp_tcp_check_result;
+        TRUNCATE pg_temp.tmp_tcp_check_result;
+        v_t0 := clock_timestamp();
         
         BEGIN
-            EXECUTE FORMAT('COPY tmp_tcp_check_result FROM PROGRAM %L', v_shell_cmd);
-            SELECT res INTO v_success FROM tmp_tcp_check_result;
-            status_connect := (v_success = 1);
+            EXECUTE FORMAT('COPY pg_temp.tmp_tcp_check_result FROM PROGRAM $__$ %s $__$ WITH (DELIMITER ''^'');', v_shell_cmd);
+            SELECT res INTO v_success FROM pg_temp.tmp_tcp_check_result LIMIT 1;
+            status_connect := (COALESCE(v_success, 0) = 1);
         EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'Error ejecutando sonda TCP en %:% -> %', host(ip), port, SQLERRM;
             status_connect := FALSE;
         END;
+
+        latency_ms := round(EXTRACT(EPOCH FROM (clock_timestamp() - v_t0))::NUMERIC * 1000.0, 2);
 
         RETURN NEXT;
     END LOOP;
 
+    DROP TABLE IF EXISTS pg_temp.tmp_tcp_check_result;
     RETURN;
 END;
-$$; 
+$$;
+ 
 
 -- HARDENING: Seguridad de accesos
 -- Eliminamos cualquier permiso automático para el rol PUBLIC (todos los usuarios)
